@@ -1268,6 +1268,130 @@ static void test_modinv64_uint16(uint16_t* out, const uint16_t* in, const uint16
         for (i = 0; i < 16; ++i) CHECK(tmp[i] == in[i]);
     }
 }
+
+/* Return the number of bits needed to represent the number a, given as 4 64-bit limbs. */
+static int bitlen_4x64(const uint64_t *a) {
+    int i;
+    for (i = 255; i >= 0; --i) {
+        if ((a[i >> 6] >> (i & 63)) & 1) return i + 1;
+    }
+    return 0;
+}
+
+/* Return bits pos up to pos+count-1 of the number a, given as 4 64-bit limbs. */
+static uint64_t bits_4x64(const uint64_t *a, int pos, int count) {
+    uint64_t r = 0;
+    int i;
+    for (i = 0; i < count; ++i) {
+        if (pos + i < 256) r |= ((a[(pos + i) >> 6] >> ((pos + i) & 63)) & 1) << i;
+    }
+    return r;
+}
+
+/* Generate a number with 4 64-bit limbs of at most bits bits (with many subsequent 0s and 1s). */
+static void random_4x64_test(uint64_t *r, int bits) {
+    unsigned char b32[32];
+    int i, j;
+    testrand256_test(b32);
+    for (i = 0; i < 4; ++i) {
+        r[i] = 0;
+        for (j = 0; j < 8; ++j) r[i] |= (uint64_t)b32[8 * i + j] << (8 * j);
+    }
+    for (i = bits; i < 256; ++i) r[i >> 6] &= ~((uint64_t)1 << (i & 63));
+}
+
+/* Compute r = a*b + (c << 31) in 5 limbs, for a and c with 4 limbs. */
+static void muladd_4x64(uint64_t *r, const uint64_t *a, uint64_t b, const uint64_t *c) {
+    secp256k1_uint128 acc;
+    int i;
+    secp256k1_u128_from_u64(&acc, 0);
+    for (i = 0; i < 5; ++i) {
+        if (i < 4) {
+            secp256k1_u128_accum_mul(&acc, a[i], b);
+            secp256k1_u128_accum_u64(&acc, c[i] << 31);
+        }
+        if (i > 0) secp256k1_u128_accum_u64(&acc, c[i - 1] >> 33);
+        r[i] = secp256k1_u128_to_u64(&acc);
+        secp256k1_u128_rshift(&acc, 64);
+    }
+}
+
+/* Check that nf = (u*f + v*g) / 2^31 for a row [u v] of a transition matrix as produced by
+ * secp256k1_modinv64_bingcd_update_fg. */
+static void check_bingcd_row(const uint64_t *nf, const uint64_t *f, const uint64_t *g, int64_t u, int64_t v) {
+    static const uint64_t ZERO[4] = {0, 0, 0, 0};
+    uint64_t lhs[5], rhs[5];
+    int i;
+    /* u and v cannot both be zero, and have opposite signs if they are both nonzero. */
+    CHECK(u != 0 || v != 0);
+    if (u >= 0 && v <= 0) {
+        /* u*f = (-v)*g + (nf << 31) */
+        CHECK(u + (-v) <= ((int64_t)1 << 31));
+        muladd_4x64(lhs, f, (uint64_t)u, ZERO);
+        muladd_4x64(rhs, g, (uint64_t)(-v), nf);
+    } else {
+        /* v*g = (-u)*f + (nf << 31) */
+        CHECK(u <= 0 && v >= 0);
+        CHECK((-u) + v <= ((int64_t)1 << 31));
+        muladd_4x64(lhs, g, (uint64_t)v, ZERO);
+        muladd_4x64(rhs, f, (uint64_t)(-u), nf);
+    }
+    for (i = 0; i < 5; ++i) CHECK(lhs[i] == rhs[i]);
+}
+
+/* Test the building blocks of the constant-time secp256k1_modinv64. */
+static void test_modinv64_bingcd(void) {
+    const uint64_t M31 = UINT64_MAX >> 33;
+    int i, j;
+
+    /* Test secp256k1_modinv64_pow2_clz for every position of the top bit. */
+    for (i = 0; i < 64; ++i) {
+        uint64_t x = ((uint64_t)1 << i) | ((testrand64() >> 1) >> (63 - i));
+        CHECK(secp256k1_modinv64_pow2_clz(x) == (uint64_t)1 << (63 - i));
+    }
+
+    for (i = 0; i < 64 * COUNT; ++i) {
+        uint64_t f[4], g[4], nf[4], ng[4], fa, ga;
+        secp256k1_modinv64_trans2x2 t;
+        secp256k1_int128 det;
+        int n, steps;
+
+        /* Generate f and g of random bit lengths, with f odd. */
+        random_4x64_test(f, testrand_int(257));
+        random_4x64_test(g, testrand_int(257));
+        f[0] |= 1;
+
+        /* Test secp256k1_modinv64_bingcd_approx against a bit by bit computation. */
+        n = bitlen_4x64(f);
+        if (bitlen_4x64(g) > n) n = bitlen_4x64(g);
+        if (n < 64) n = 64;
+        secp256k1_modinv64_bingcd_approx(&fa, &ga, f, g);
+        CHECK(fa == ((bits_4x64(f, n - 33, 33) << 31) | (f[0] & M31)));
+        CHECK(ga == ((bits_4x64(g, n - 33, 33) << 31) | (g[0] & M31)));
+        if (n == 64) {
+            CHECK(fa == f[0]);
+            CHECK(ga == g[0]);
+        }
+
+        /* Test secp256k1_modinv64_bingcd_steps and secp256k1_modinv64_bingcd_update_fg for a
+         * random number of iterations. */
+        steps = testrand_int(32);
+        secp256k1_modinv64_bingcd_steps(&t, fa, ga, steps);
+        CHECK(t.u >= 0 && t.v >= 0 && t.u + t.v <= ((int64_t)1 << 31));
+        CHECK(t.q >= 0 && t.r >= 0 && t.q + t.r <= ((int64_t)1 << 31));
+        for (j = 0; j < 4; ++j) {
+            nf[j] = f[j];
+            ng[j] = g[j];
+        }
+        secp256k1_modinv64_bingcd_update_fg(nf, ng, &t);
+        CHECK((nf[0] & 1) == 1);
+        check_bingcd_row(nf, f, g, t.u, t.v);
+        check_bingcd_row(ng, f, g, t.q, t.r);
+        /* The determinant is 2^steps or -2^steps, times 2^(31-steps) for each of the two rows. */
+        secp256k1_i128_det(&det, t.u, t.v, t.q, t.r);
+        CHECK(secp256k1_i128_check_pow2(&det, 62 - steps, 1) || secp256k1_i128_check_pow2(&det, 62 - steps, -1));
+    }
+}
 #endif
 
 /* test if a and b are coprime */
@@ -1891,6 +2015,10 @@ static void run_modinv_tests(void) {
     };
 
     int i, j, ok;
+
+#ifdef SECP256K1_WIDEMUL_INT128
+    test_modinv64_bingcd();
+#endif
 
     /* Test known inputs/outputs */
     for (i = 0; (size_t)i < ARRAY_SIZE(CASES); ++i) {
