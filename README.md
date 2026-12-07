@@ -44,6 +44,7 @@ Implementation details
     * Using 4 64-bit limbs (relying on __int128 support in the compiler).
     * Using 8 32-bit limbs.
 * Modular inverses (both field elements and scalars) based on [safegcd](https://gcd.cr.yp.to/index.html) with some modifications, and a variable-time variant (by Peter Dettman).
+  * Constant-time inverses on 64-bit platforms use the [optimized binary GCD](https://eprint.iacr.org/2020/972) by Thomas Pornin instead.
 * Group operations
   * Point addition formula specifically simplified for the curve equation (y^2 = x^3 + 7).
   * Use addition between points in Jacobian and affine coordinates where possible.
