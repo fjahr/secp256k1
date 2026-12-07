@@ -10,11 +10,16 @@
 #include "int128.h"
 #include "modinv64.h"
 
-/* This file implements modular inversion based on the paper "Fast constant-time gcd computation and
- * modular inversion" by Daniel J. Bernstein and Bo-Yin Yang.
+/* This file implements modular inversion and the Jacobi symbol.
  *
- * For an explanation of the algorithm, see doc/safegcd_implementation.md. This file contains an
- * implementation for N=62, using 62-bit signed limbs represented as int64_t.
+ * The variable-time functions are based on the paper "Fast constant-time gcd computation and
+ * modular inversion" by Daniel J. Bernstein and Bo-Yin Yang. For an explanation of the algorithm,
+ * see doc/safegcd_implementation.md. This file contains an implementation for N=62, using 62-bit
+ * signed limbs represented as int64_t.
+ *
+ * The constant-time modular inverse is based on the paper "Optimized Binary GCD for Modular
+ * Inversion" by Thomas Pornin. For an explanation of the algorithm, see
+ * doc/bingcd_implementation.md.
  */
 
 /* Data type for transition matrices (see section 3 of explanation).
@@ -156,79 +161,6 @@ static void secp256k1_modinv64_normalize_62(secp256k1_modinv64_signed62 *r, int6
     VERIFY_CHECK(secp256k1_modinv64_mul_cmp_62(r, 5, &modinfo->modulus, 1) < 0); /* r < modulus */
 }
 
-/* Compute the transition matrix and eta for 59 divsteps (where zeta=-(delta+1/2)).
- * Note that the transformation matrix is scaled by 2^62 and not 2^59.
- *
- * Input:  zeta: initial zeta
- *         f0:   bottom limb of initial f
- *         g0:   bottom limb of initial g
- * Output: t: transition matrix
- * Return: final zeta
- *
- * Implements the divsteps_n_matrix function from the explanation.
- */
-static int64_t secp256k1_modinv64_divsteps_59(int64_t zeta, uint64_t f0, uint64_t g0, secp256k1_modinv64_trans2x2 *t) {
-    /* u,v,q,r are the elements of the transformation matrix being built up,
-     * starting with the identity matrix times 8 (because the caller expects
-     * a result scaled by 2^62). Semantically they are signed integers
-     * in range [-2^62,2^62], but here represented as unsigned mod 2^64. This
-     * permits left shifting (which is UB for negative numbers). The range
-     * being inside [-2^63,2^63) means that casting to signed works correctly.
-     */
-    uint64_t u = 8, v = 0, q = 0, r = 8;
-    volatile uint64_t c1, c2;
-    uint64_t mask1, mask2, f = f0, g = g0, x, y, z;
-    int i;
-
-    for (i = 3; i < 62; ++i) {
-        VERIFY_CHECK((f & 1) == 1); /* f must always be odd */
-        VERIFY_CHECK((u * f0 + v * g0) == f << i);
-        VERIFY_CHECK((q * f0 + r * g0) == g << i);
-        /* Compute conditional masks for (zeta < 0) and for (g & 1). */
-        c1 = zeta >> 63;
-        mask1 = c1;
-        c2 = g & 1;
-        mask2 = -c2;
-        /* Compute x,y,z, conditionally negated versions of f,u,v. */
-        x = (f ^ mask1) - mask1;
-        y = (u ^ mask1) - mask1;
-        z = (v ^ mask1) - mask1;
-        /* Conditionally add x,y,z to g,q,r. */
-        g += x & mask2;
-        q += y & mask2;
-        r += z & mask2;
-        /* In what follows, mask1 is a condition mask for (zeta < 0) and (g & 1). */
-        mask1 &= mask2;
-        /* Conditionally change zeta into -zeta-2 or zeta-1. */
-        zeta = (zeta ^ mask1) - 1;
-        /* Conditionally add g,q,r to f,u,v. */
-        f += g & mask1;
-        u += q & mask1;
-        v += r & mask1;
-        /* Shifts */
-        g >>= 1;
-        u <<= 1;
-        v <<= 1;
-        /* Bounds on zeta that follow from the bounds on iteration count (max 10*59 divsteps). */
-        VERIFY_CHECK(zeta >= -591 && zeta <= 591);
-    }
-    /* Return data in t and return value. */
-    t->u = (int64_t)u;
-    t->v = (int64_t)v;
-    t->q = (int64_t)q;
-    t->r = (int64_t)r;
-
-    /* The determinant of t must be a power of two. This guarantees that multiplication with t
-     * does not change the gcd of f and g, apart from adding a power-of-2 factor to it (which
-     * will be divided out again). As each divstep's individual matrix has determinant 2, the
-     * aggregate of 59 of them will have determinant 2^59. Multiplying with the initial
-     * 8*identity (which has determinant 2^6) means the overall outputs has determinant
-     * 2^65. */
-    VERIFY_CHECK(secp256k1_modinv64_det_check_pow2(t, 65, 0));
-
-    return zeta;
-}
-
 /* Compute the transition matrix and eta for 62 divsteps (variable time, eta=-delta).
  *
  * Input:  eta: initial eta
@@ -240,7 +172,12 @@ static int64_t secp256k1_modinv64_divsteps_59(int64_t zeta, uint64_t f0, uint64_
  * Implements the divsteps_n_matrix_var function from the explanation.
  */
 static int64_t secp256k1_modinv64_divsteps_62_var(int64_t eta, uint64_t f0, uint64_t g0, secp256k1_modinv64_trans2x2 *t) {
-    /* Transformation matrix; see comments in secp256k1_modinv64_divsteps_62. */
+    /* u,v,q,r are the elements of the transformation matrix being built up,
+     * starting with the identity matrix. Semantically they are signed integers
+     * in range [-2^62,2^62], but here represented as unsigned mod 2^64. This
+     * permits left shifting (which is UB for negative numbers). The range
+     * being inside [-2^63,2^63) means that casting to signed works correctly.
+     */
     uint64_t u = 1, v = 0, q = 0, r = 1;
     uint64_t f = f0, g = g0, m;
     uint32_t w;
@@ -326,7 +263,7 @@ static int64_t secp256k1_modinv64_divsteps_62_var(int64_t eta, uint64_t f0, uint
  * Return:       final eta
  */
 static int64_t secp256k1_modinv64_posdivsteps_62_var(int64_t eta, uint64_t f0, uint64_t g0, secp256k1_modinv64_trans2x2 *t, int *jacp) {
-    /* Transformation matrix; see comments in secp256k1_modinv64_divsteps_62. */
+    /* Transformation matrix; see comments in secp256k1_modinv64_divsteps_62_var. */
     uint64_t u = 1, v = 0, q = 0, r = 1;
     uint64_t f = f0, g = g0, m;
     uint32_t w;
@@ -411,7 +348,7 @@ static int64_t secp256k1_modinv64_posdivsteps_62_var(int64_t eta, uint64_t f0, u
  *
  * This implements the update_de function from the explanation.
  */
-static void secp256k1_modinv64_update_de_62(secp256k1_modinv64_signed62 *d, secp256k1_modinv64_signed62 *e, const secp256k1_modinv64_trans2x2 *t, const secp256k1_modinv64_modinfo* modinfo) {
+SECP256K1_FORCE_INLINE static void secp256k1_modinv64_update_de_62(secp256k1_modinv64_signed62 *d, secp256k1_modinv64_signed62 *e, const secp256k1_modinv64_trans2x2 *t, const secp256k1_modinv64_modinfo* modinfo) {
     const uint64_t M62 = UINT64_MAX >> 2;
     const int64_t d0 = d->v[0], d1 = d->v[1], d2 = d->v[2], d3 = d->v[3], d4 = d->v[4];
     const int64_t e0 = e->v[0], e1 = e->v[1], e2 = e->v[2], e3 = e->v[3], e4 = e->v[4];
@@ -496,57 +433,6 @@ static void secp256k1_modinv64_update_de_62(secp256k1_modinv64_signed62 *d, secp
     VERIFY_CHECK(secp256k1_modinv64_mul_cmp_62(e, 5, &modinfo->modulus, 1) < 0);  /* e <    modulus */
 }
 
-/* Compute (t/2^62) * [f, g], where t is a transition matrix scaled by 2^62.
- *
- * This implements the update_fg function from the explanation.
- */
-static void secp256k1_modinv64_update_fg_62(secp256k1_modinv64_signed62 *f, secp256k1_modinv64_signed62 *g, const secp256k1_modinv64_trans2x2 *t) {
-    const uint64_t M62 = UINT64_MAX >> 2;
-    const int64_t f0 = f->v[0], f1 = f->v[1], f2 = f->v[2], f3 = f->v[3], f4 = f->v[4];
-    const int64_t g0 = g->v[0], g1 = g->v[1], g2 = g->v[2], g3 = g->v[3], g4 = g->v[4];
-    const int64_t u = t->u, v = t->v, q = t->q, r = t->r;
-    secp256k1_int128 cf, cg;
-    /* Start computing t*[f,g]. */
-    secp256k1_i128_mul(&cf, u, f0);
-    secp256k1_i128_accum_mul(&cf, v, g0);
-    secp256k1_i128_mul(&cg, q, f0);
-    secp256k1_i128_accum_mul(&cg, r, g0);
-    /* Verify that the bottom 62 bits of the result are zero, and then throw them away. */
-    VERIFY_CHECK((secp256k1_i128_to_u64(&cf) & M62) == 0); secp256k1_i128_rshift(&cf, 62);
-    VERIFY_CHECK((secp256k1_i128_to_u64(&cg) & M62) == 0); secp256k1_i128_rshift(&cg, 62);
-    /* Compute limb 1 of t*[f,g], and store it as output limb 0 (= down shift). */
-    secp256k1_i128_accum_mul(&cf, u, f1);
-    secp256k1_i128_accum_mul(&cf, v, g1);
-    secp256k1_i128_accum_mul(&cg, q, f1);
-    secp256k1_i128_accum_mul(&cg, r, g1);
-    f->v[0] = secp256k1_i128_to_u64(&cf) & M62; secp256k1_i128_rshift(&cf, 62);
-    g->v[0] = secp256k1_i128_to_u64(&cg) & M62; secp256k1_i128_rshift(&cg, 62);
-    /* Compute limb 2 of t*[f,g], and store it as output limb 1. */
-    secp256k1_i128_accum_mul(&cf, u, f2);
-    secp256k1_i128_accum_mul(&cf, v, g2);
-    secp256k1_i128_accum_mul(&cg, q, f2);
-    secp256k1_i128_accum_mul(&cg, r, g2);
-    f->v[1] = secp256k1_i128_to_u64(&cf) & M62; secp256k1_i128_rshift(&cf, 62);
-    g->v[1] = secp256k1_i128_to_u64(&cg) & M62; secp256k1_i128_rshift(&cg, 62);
-    /* Compute limb 3 of t*[f,g], and store it as output limb 2. */
-    secp256k1_i128_accum_mul(&cf, u, f3);
-    secp256k1_i128_accum_mul(&cf, v, g3);
-    secp256k1_i128_accum_mul(&cg, q, f3);
-    secp256k1_i128_accum_mul(&cg, r, g3);
-    f->v[2] = secp256k1_i128_to_u64(&cf) & M62; secp256k1_i128_rshift(&cf, 62);
-    g->v[2] = secp256k1_i128_to_u64(&cg) & M62; secp256k1_i128_rshift(&cg, 62);
-    /* Compute limb 4 of t*[f,g], and store it as output limb 3. */
-    secp256k1_i128_accum_mul(&cf, u, f4);
-    secp256k1_i128_accum_mul(&cf, v, g4);
-    secp256k1_i128_accum_mul(&cg, q, f4);
-    secp256k1_i128_accum_mul(&cg, r, g4);
-    f->v[3] = secp256k1_i128_to_u64(&cf) & M62; secp256k1_i128_rshift(&cf, 62);
-    g->v[3] = secp256k1_i128_to_u64(&cg) & M62; secp256k1_i128_rshift(&cg, 62);
-    /* What remains is limb 5 of t*[f,g]; store it as output limb 4. */
-    f->v[4] = secp256k1_i128_to_i64(&cf);
-    g->v[4] = secp256k1_i128_to_i64(&cg);
-}
-
 /* Compute (t/2^62) * [f, g], where t is a transition matrix for 62 divsteps.
  *
  * Version that operates on a variable number of limbs in f and g.
@@ -587,52 +473,390 @@ static void secp256k1_modinv64_update_fg_62_var(int len, secp256k1_modinv64_sign
     g->v[len - 1] = secp256k1_i128_to_i64(&cg);
 }
 
-/* Compute the inverse of x modulo modinfo->modulus, and replace x with it (constant time in x). */
-static void secp256k1_modinv64(secp256k1_modinv64_signed62 *x, const secp256k1_modinv64_modinfo *modinfo) {
-    /* Start with d=0, e=1, f=modulus, g=x, zeta=-1. */
+/* The functions below implement the constant-time modular inverse. They operate on f and g in
+ * a representation of 4 unsigned 64-bit limbs, where f is always odd and both are non-negative.
+ * See doc/bingcd_implementation.md for an explanation. */
+
+#ifdef VERIFY
+/* Return the number of bits needed to represent the 4-limb number a (variable time). */
+static int secp256k1_modinv64_bingcd_bitlen_var(const uint64_t *a) {
+    int i;
+    for (i = 255; i >= 0; --i) {
+        if ((a[i >> 6] >> (i & 63)) & 1) return i + 1;
+    }
+    return 0;
+}
+
+/* Return -1 for a<b, 0 for a==b, 1 for a>b, where a and b have 4 limbs (variable time). */
+static int secp256k1_modinv64_bingcd_cmp_var(const uint64_t *a, const uint64_t *b) {
+    int i;
+    for (i = 3; i >= 0; --i) {
+        if (a[i] < b[i]) return -1;
+        if (a[i] > b[i]) return 1;
+    }
+    return 0;
+}
+#endif
+
+/* Convert a signed62 number in range [0,2^256) with limbs in range (-2^62,2^62) to 4 unsigned
+ * 64-bit limbs. */
+SECP256K1_FORCE_INLINE static void secp256k1_modinv64_bingcd_from_signed62(uint64_t *r, const secp256k1_modinv64_signed62 *a) {
+    const int64_t M62 = (int64_t)(UINT64_MAX >> 2);
+    int64_t a0 = a->v[0], a1 = a->v[1], a2 = a->v[2], a3 = a->v[3], a4 = a->v[4];
+
+    /* Propagate the top bits, to bring the limbs to range [0,2^62). */
+    a1 += a0 >> 62; a0 &= M62;
+    a2 += a1 >> 62; a1 &= M62;
+    a3 += a2 >> 62; a2 &= M62;
+    a4 += a3 >> 62; a3 &= M62;
+    VERIFY_CHECK(a4 >> 8 == 0);
+
+    r[0] = (uint64_t)a0      | (uint64_t)a1 << 62;
+    r[1] = (uint64_t)a1 >> 2 | (uint64_t)a2 << 60;
+    r[2] = (uint64_t)a2 >> 4 | (uint64_t)a3 << 58;
+    r[3] = (uint64_t)a3 >> 6 | (uint64_t)a4 << 56;
+}
+
+/* Return 2^z, where z is the number of leading zero bits of x. x must be nonzero. */
+static SECP256K1_INLINE uint64_t secp256k1_modinv64_pow2_clz(uint64_t x) {
+    VERIFY_CHECK(x != 0);
+    /* Reverse the order of the bits of x. Compilers recognize this as a bit reversal and use a
+     * dedicated instruction for (part of) it where one exists. */
+    x = ((x >> 1) & 0x5555555555555555ULL) | ((x & 0x5555555555555555ULL) << 1);
+    x = ((x >> 2) & 0x3333333333333333ULL) | ((x & 0x3333333333333333ULL) << 2);
+    x = ((x >> 4) & 0x0F0F0F0F0F0F0F0FULL) | ((x & 0x0F0F0F0F0F0F0F0FULL) << 4);
+    x = ((x >> 8) & 0x00FF00FF00FF00FFULL) | ((x & 0x00FF00FF00FF00FFULL) << 8);
+    x = ((x >> 16) & 0x0000FFFF0000FFFFULL) | ((x & 0x0000FFFF0000FFFFULL) << 16);
+    x = (x >> 32) | (x << 32);
+    /* The leading zeros have become trailing zeros. Isolate the lowest set bit. */
+    return x & (0 - x);
+}
+
+/* Compute the 64-bit approximations fa and ga of f and g.
+ *
+ * Let n = max(bitlength(f), bitlength(g), 64). The approximation of f consists of the top 33
+ * bits of f when seen as an n-bit number, followed by the bottom 31 bits of f. That is,
+ * fa = ((f >> (n-33)) << 31) + (f mod 2^31), and likewise for ga. If f and g are both below 2^64,
+ * the approximations are exact.
+ *
+ * This implements the approx function from the explanation.
+ */
+SECP256K1_FORCE_INLINE static void secp256k1_modinv64_bingcd_approx(uint64_t *fa, uint64_t *ga, const uint64_t *f, const uint64_t *g) {
+    const uint64_t M31 = UINT64_MAX >> 33;
+    const uint64_t m1 = f[1] | g[1], m2 = f[2] | g[2], m3 = f[3] | g[3];
+    volatile uint64_t vz;
+    uint64_t z3, z2, z1, fh, fl, gh, gl, mh, q;
+    secp256k1_uint128 p;
+
+    /* Compute condition masks for f and g being zero in limb 3, in limbs 3 and 2, and in limbs
+     * 3, 2 and 1. */
+    mh = m3;
+    vz = ((mh | (0 - mh)) >> 63) ^ 1;
+    z3 = 0 - vz;
+    mh |= m2;
+    vz = ((mh | (0 - mh)) >> 63) ^ 1;
+    z2 = 0 - vz;
+    mh |= m1;
+    vz = ((mh | (0 - mh)) >> 63) ^ 1;
+    z1 = 0 - vz;
+    /* Select the top limb in which f or g is nonzero into fh,gh, or limb 0 if there is none
+     * above it. All limbs above the selected one are zero, so they can be included without
+     * masking. Select the limb below it into fl,gl. */
+    fh = f[3] | (f[2] & z3) | (f[1] & z2) | (f[0] & z1);
+    fl = (f[2] & ~z3) | (f[1] & (z3 ^ z2)) | (f[0] & (z2 ^ z1));
+    gh = g[3] | (g[2] & z3) | (g[1] & z2) | (g[0] & z1);
+    gl = (g[2] & ~z3) | (g[1] & (z3 ^ z2)) | (g[0] & (z2 ^ z1));
+    /* Select the same limb of (f | g) into mh. If that is limb 0, use 2^63 instead, as no
+     * shifting is needed in that case (n=64). */
+    mh = m3 | (m2 & z3) | (m1 & z2) | (((uint64_t)1 << 63) & z1);
+    /* Let s be the number of leading zero bits of mh. Compute q = 2^s. */
+    q = secp256k1_modinv64_pow2_clz(mh);
+    /* Shift the double limbs (fh,fl) and (gh,gl) left by s bits, by multiplying them with q, and
+     * keep the top limb of the results. This is the top 64 bits of f and g, seen as n-bit
+     * numbers. */
+    secp256k1_u128_mul(&p, fl, q);
+    VERIFY_CHECK((fh * q) / q == fh);
+    fh = fh * q + secp256k1_u128_hi_u64(&p);
+    secp256k1_u128_mul(&p, gl, q);
+    VERIFY_CHECK((gh * q) / q == gh);
+    gh = gh * q + secp256k1_u128_hi_u64(&p);
+    VERIFY_CHECK(z1 != 0 || ((fh | gh) >> 63) == 1);
+    /* Combine the top 33 bits with the bottom 31 bits. */
+    *fa = (fh & ~M31) | (f[0] & M31);
+    *ga = (gh & ~M31) | (g[0] & M31);
+}
+
+/* Perform n iterations of the binary GCD algorithm on the approximations f and g (with f odd),
+ * and compute the corresponding transition matrix. n must be in range [0,31].
+ *
+ * In every iteration:
+ * - if g is even:           g becomes g/2
+ * - if g is odd and g >= f: g becomes (g-f)/2
+ * - if g is odd and g < f:  (f,g) becomes (g,(f-g)/2)
+ *
+ * On output, t holds non-negative numbers u,v,q,r with u+v <= 2^31 and q+r <= 2^31 for which
+ * |u*f - v*g| = 2^31 * (final f) and |q*f - r*g| = 2^31 * (final g), for the input values of f
+ * and g. If n is less than 31, the outputs are thus scaled by an additional factor 2^(31-n).
+ *
+ * This implements the bingcd_steps function from the explanation.
+ */
+SECP256K1_FORCE_INLINE static void secp256k1_modinv64_bingcd_steps(secp256k1_modinv64_trans2x2 *t, uint64_t f, uint64_t g, int n) {
+    /* uv holds u in its bottom 32 bits and v in its top 32 bits, and likewise qr holds q and r.
+     * As none of them ever exceeds 2^31, additions do not carry from one into the other. */
+    uint64_t uv = (uint64_t)1 << (31 - n), qr = uv << 32;
+    volatile uint64_t vmask;
+    uint64_t mask1, mask2, hg, d1, d2;
+    int i;
+#ifdef VERIFY
+    const uint64_t f0 = f, g0 = g;
+#endif
+
+    VERIFY_CHECK(n >= 0 && n <= 31);
+    for (i = 0; i < n; ++i) {
+#ifdef VERIFY
+        {
+            const uint64_t u = uv & 0xFFFFFFFFULL, v = uv >> 32, q = qr & 0xFFFFFFFFULL, r = qr >> 32;
+            const uint64_t sf = f << (31 - n + i), sg = g << (31 - n + i);
+            VERIFY_CHECK((f & 1) == 1); /* f must always be odd */
+            VERIFY_CHECK(u + v <= ((uint64_t)1 << (31 - n + i)));
+            VERIFY_CHECK(q + r <= ((uint64_t)1 << (31 - n + i)));
+            VERIFY_CHECK(u * f0 - v * g0 == sf || v * g0 - u * f0 == sf);
+            VERIFY_CHECK(q * f0 - r * g0 == sg || r * g0 - q * f0 == sg);
+        }
+#endif
+        /* Compute conditional masks for (g & 1) and for ((g & 1) && g < f). The volatile
+         * variable is read back right after each write. Some CPUs forward a store to a load
+         * several cycles faster when the load directly follows the store. */
+        vmask = 0 - (g & 1);
+        mask1 = vmask;
+        vmask = 0 - (uint64_t)(g < f);
+        mask2 = vmask;
+        mask2 &= mask1;
+        /* Compute the three values g can become: g/2, (g-f)/2 and (f-g)/2. The latter two are
+         * only meaningful if g is odd. */
+        hg = g >> 1;
+        d1 = (g - f) >> 1;
+        d2 = (f - g) >> 1;
+        /* Conditionally set f to g. */
+        f ^= (f ^ g) & mask2;
+        /* Select the new g. */
+        g = hg ^ ((hg ^ d1) & mask1) ^ ((d1 ^ d2) & mask2);
+        /* Conditionally add u,v to q,r, and then conditionally set u,v to the old q,r. The
+         * signed transition matrix always has the rows s*[u,-v] and -s*[q,-r] for a sign s.
+         * Subtracting its first row from its second one thus adds up the absolute values, and
+         * that holds with and without swapping the rows first. */
+        hg = qr;
+        qr += uv & mask1;
+        uv ^= (uv ^ hg) & mask2;
+        /* Double u,v. */
+        uv <<= 1;
+    }
+    /* Return data in t. */
+    t->u = (int64_t)(uv & 0xFFFFFFFFULL);
+    t->v = (int64_t)(uv >> 32);
+    t->q = (int64_t)(qr & 0xFFFFFFFFULL);
+    t->r = (int64_t)(qr >> 32);
+    VERIFY_CHECK(t->u + t->v <= ((int64_t)1 << 31));
+    VERIFY_CHECK(t->q + t->r <= ((int64_t)1 << 31));
+}
+
+/* Compute r = |a*f - b*g| / 2^31, for f and g with 4 limbs each and a,b in range [0,2^31]. The
+ * division must be exact, and its result must be below 2^256.
+ *
+ * Returns a mask of all ones if a*f < b*g, and 0 otherwise.
+ */
+SECP256K1_FORCE_INLINE static uint64_t secp256k1_modinv64_bingcd_absdiff_31(uint64_t *r, const uint64_t *f, const uint64_t *g, uint64_t a, uint64_t b) {
+    secp256k1_uint128 c;
+    uint64_t l0, l1, l2, l3, h0, h1, h2, h3, t0, t1, t2, t3, t4, n0, n1, n2, n3, neg;
+    volatile uint64_t vneg;
+
+    VERIFY_CHECK(a <= ((uint64_t)1 << 31) && b <= ((uint64_t)1 << 31));
+    /* Compute t = a*f - b*g in 5 limbs, in two's complement. If ~g denotes the number obtained
+     * by complementing all 256 bits of g, then -g = ~g + 1 - 2^256. Hence
+     * t = a*f + b*(~g) + b - b*2^256, which needs unsigned multiplications only.
+     *
+     * First compute a*f[i] + b*(~g[i]) for every limb. These are below 2^96 and do not depend
+     * on each other. */
+    secp256k1_u128_mul(&c, a, f[0]);
+    secp256k1_u128_accum_mul(&c, b, ~g[0]);
+    l0 = secp256k1_u128_to_u64(&c); h0 = secp256k1_u128_hi_u64(&c);
+    secp256k1_u128_mul(&c, a, f[1]);
+    secp256k1_u128_accum_mul(&c, b, ~g[1]);
+    l1 = secp256k1_u128_to_u64(&c); h1 = secp256k1_u128_hi_u64(&c);
+    secp256k1_u128_mul(&c, a, f[2]);
+    secp256k1_u128_accum_mul(&c, b, ~g[2]);
+    l2 = secp256k1_u128_to_u64(&c); h2 = secp256k1_u128_hi_u64(&c);
+    secp256k1_u128_mul(&c, a, f[3]);
+    secp256k1_u128_accum_mul(&c, b, ~g[3]);
+    l3 = secp256k1_u128_to_u64(&c); h3 = secp256k1_u128_hi_u64(&c);
+    /* Then add them up, together with b. Only a single carry bit passes from limb to limb. */
+    secp256k1_u128_from_u64(&c, l0);
+    secp256k1_u128_accum_u64(&c, b);
+    t0 = secp256k1_u128_to_u64(&c); secp256k1_u128_rshift(&c, 64);
+    secp256k1_u128_accum_u64(&c, l1);
+    secp256k1_u128_accum_u64(&c, h0);
+    t1 = secp256k1_u128_to_u64(&c); secp256k1_u128_rshift(&c, 64);
+    secp256k1_u128_accum_u64(&c, l2);
+    secp256k1_u128_accum_u64(&c, h1);
+    t2 = secp256k1_u128_to_u64(&c); secp256k1_u128_rshift(&c, 64);
+    secp256k1_u128_accum_u64(&c, l3);
+    secp256k1_u128_accum_u64(&c, h2);
+    t3 = secp256k1_u128_to_u64(&c); secp256k1_u128_rshift(&c, 64);
+    t4 = secp256k1_u128_to_u64(&c) + h3 - b;
+    /* The bottom 31 bits of the result must be zero. */
+    VERIFY_CHECK((t0 & (UINT64_MAX >> 33)) == 0);
+    /* The result must be in range (-2^287,2^287). */
+    VERIFY_CHECK((int64_t)t4 >> 31 == 0 || (int64_t)t4 >> 31 == -1);
+    /* Shift t down by 31 bits. */
+    t0 = (t0 >> 31) | (t1 << 33);
+    t1 = (t1 >> 31) | (t2 << 33);
+    t2 = (t2 >> 31) | (t3 << 33);
+    t3 = (t3 >> 31) | (t4 << 33);
+    /* Compute its negation n = ~t + 1. This does not depend on the sign of t, which is only
+     * known once its top limb is. The carry into a limb only depends on the limbs below it. */
+    secp256k1_u128_from_u64(&c, ~t0);
+    secp256k1_u128_accum_u64(&c, 1);
+    n0 = secp256k1_u128_to_u64(&c); secp256k1_u128_rshift(&c, 64);
+    secp256k1_u128_accum_u64(&c, ~t1);
+    n1 = secp256k1_u128_to_u64(&c); secp256k1_u128_rshift(&c, 64);
+    secp256k1_u128_accum_u64(&c, ~t2);
+    n2 = secp256k1_u128_to_u64(&c); secp256k1_u128_rshift(&c, 64);
+    secp256k1_u128_accum_u64(&c, ~t3);
+    n3 = secp256k1_u128_to_u64(&c);
+    /* Compute a conditional mask for (t < 0), and select n if it is set. */
+    vneg = t4 >> 63;
+    neg = 0 - vneg;
+    r[0] = t0 ^ ((t0 ^ n0) & neg);
+    r[1] = t1 ^ ((t1 ^ n1) & neg);
+    r[2] = t2 ^ ((t2 ^ n2) & neg);
+    r[3] = t3 ^ ((t3 ^ n3) & neg);
+    return neg;
+}
+
+/* Replace f with |u*f - v*g| / 2^31 and g with |q*f - r*g| / 2^31, where u,v,q,r are the
+ * outputs of secp256k1_modinv64_bingcd_steps in t.
+ *
+ * On output, t holds the signed u,v,q,r for which the new f and g equal (u*f + v*g) / 2^31 and
+ * (q*f + r*g) / 2^31, in terms of the old f and g. They satisfy |u|+|v| <= 2^31 and
+ * |q|+|r| <= 2^31.
+ *
+ * This implements the update_fg function from the explanation.
+ */
+SECP256K1_FORCE_INLINE static void secp256k1_modinv64_bingcd_update_fg(uint64_t *f, uint64_t *g, secp256k1_modinv64_trans2x2 *t) {
+    uint64_t nf[4], ng[4];
+    /* The masks are 0 or -1 when interpreted as int64_t. */
+    const int64_t sf = (int64_t)secp256k1_modinv64_bingcd_absdiff_31(nf, f, g, (uint64_t)t->u, (uint64_t)t->v);
+    const int64_t sg = (int64_t)secp256k1_modinv64_bingcd_absdiff_31(ng, f, g, (uint64_t)t->q, (uint64_t)t->r);
+
+    f[0] = nf[0]; f[1] = nf[1]; f[2] = nf[2]; f[3] = nf[3];
+    g[0] = ng[0]; g[1] = ng[1]; g[2] = ng[2]; g[3] = ng[3];
+    /* Turn [u v] into [u -v] if u*f >= v*g, and into [-u v] otherwise. Same for [q r]. */
+    t->u = (t->u ^ sf) - sf;
+    t->v = (t->v ^ ~sf) - ~sf;
+    t->q = (t->q ^ sg) - sg;
+    t->r = (t->r ^ ~sg) - ~sg;
+    VERIFY_CHECK(secp256k1_modinv64_abs(t->u) + secp256k1_modinv64_abs(t->v) <= ((int64_t)1 << 31));
+    VERIFY_CHECK(secp256k1_modinv64_abs(t->q) + secp256k1_modinv64_abs(t->r) <= ((int64_t)1 << 31));
+}
+
+/* Compute the inverse of x modulo modinfo->modulus, and replace x with it (constant time in x).
+ *
+ * This function is inlined into its callers, which pass a constant modinfo. That lets the
+ * compiler resolve the branches on the modulus in secp256k1_modinv64_update_de_62. */
+SECP256K1_FORCE_INLINE static void secp256k1_modinv64(secp256k1_modinv64_signed62 *x, const secp256k1_modinv64_modinfo *modinfo) {
+    /* Start with d=0, e=1, f=modulus, g=x. */
     secp256k1_modinv64_signed62 d = {{0, 0, 0, 0, 0}};
     secp256k1_modinv64_signed62 e = {{1, 0, 0, 0, 0}};
-    secp256k1_modinv64_signed62 f = modinfo->modulus;
-    secp256k1_modinv64_signed62 g = *x;
+    secp256k1_modinv64_trans2x2 t, t1, t2;
+    uint64_t f[4], g[4], fa, ga;
     int i;
-    int64_t zeta = -1; /* zeta = -(delta+1/2); delta starts at 1/2. */
+#ifdef VERIFY
+    uint64_t m[4];
+    int len, zero_in;
+#endif
 
-    /* Do 10 iterations of 59 divsteps each = 590 divsteps. This suffices for 256-bit inputs. */
-    for (i = 0; i < 10; ++i) {
-        /* Compute transition matrix and new zeta after 59 divsteps. */
-        secp256k1_modinv64_trans2x2 t;
-        zeta = secp256k1_modinv64_divsteps_59(zeta, f.v[0], g.v[0], &t);
+    secp256k1_modinv64_bingcd_from_signed62(f, &modinfo->modulus);
+    secp256k1_modinv64_bingcd_from_signed62(g, x);
+#ifdef VERIFY
+    m[0] = f[0]; m[1] = f[1]; m[2] = f[2]; m[3] = f[3];
+    VERIFY_CHECK((f[0] & 1) == 1); /* the modulus must be odd */
+    VERIFY_CHECK(secp256k1_modinv64_bingcd_cmp_var(g, f) < 0); /* x < modulus */
+    len = secp256k1_modinv64_bingcd_bitlen_var(f) + secp256k1_modinv64_bingcd_bitlen_var(g);
+    zero_in = (g[0] | g[1] | g[2] | g[3]) == 0;
+#endif
+
+    /* Do 8 times 2 rounds of 31 iterations each = 496 iterations. Every round reduces the sum
+     * of the bit lengths of f and g by at least 31 (unless g is 0). As that sum is at most 512
+     * initially, f and g both fit in 16 bits afterwards, unless x was 0. */
+    for (i = 0; i < 8; ++i) {
+        /* Compute the transition matrix for 31 iterations from approximations of f and g. */
+        secp256k1_modinv64_bingcd_approx(&fa, &ga, f, g);
+        secp256k1_modinv64_bingcd_steps(&t1, fa, ga, 31);
+        /* Update f,g using that transition matrix. */
+        secp256k1_modinv64_bingcd_update_fg(f, g, &t1);
+        /* Every iteration multiplies the determinant of the transition matrix by 2 or -2. */
+        VERIFY_CHECK(secp256k1_modinv64_det_check_pow2(&t1, 31, 1));
+#ifdef VERIFY
+        len -= 31;
+        VERIFY_CHECK((f[0] & 1) == 1);
+        VERIFY_CHECK(secp256k1_modinv64_bingcd_cmp_var(f, m) <= 0); /* f <= modulus */
+        VERIFY_CHECK(secp256k1_modinv64_bingcd_cmp_var(g, m) < 0);  /* g <  modulus */
+        VERIFY_CHECK((g[0] | g[1] | g[2] | g[3]) == 0 ||
+                     secp256k1_modinv64_bingcd_bitlen_var(f) + secp256k1_modinv64_bingcd_bitlen_var(g) <= len);
+#endif
+        /* And the same for a second round. */
+        secp256k1_modinv64_bingcd_approx(&fa, &ga, f, g);
+        secp256k1_modinv64_bingcd_steps(&t2, fa, ga, 31);
+        secp256k1_modinv64_bingcd_update_fg(f, g, &t2);
+        VERIFY_CHECK(secp256k1_modinv64_det_check_pow2(&t2, 31, 1));
+#ifdef VERIFY
+        len -= 31;
+        VERIFY_CHECK((f[0] & 1) == 1);
+        VERIFY_CHECK(secp256k1_modinv64_bingcd_cmp_var(f, m) <= 0); /* f <= modulus */
+        VERIFY_CHECK(secp256k1_modinv64_bingcd_cmp_var(g, m) < 0);  /* g <  modulus */
+        VERIFY_CHECK((g[0] | g[1] | g[2] | g[3]) == 0 ||
+                     secp256k1_modinv64_bingcd_bitlen_var(f) + secp256k1_modinv64_bingcd_bitlen_var(g) <= len);
+#endif
+        /* Multiply the two transition matrices into one for 62 iterations, scaled by 2^62. */
+        t.u = t2.u * t1.u + t2.v * t1.q;
+        t.v = t2.u * t1.v + t2.v * t1.r;
+        t.q = t2.q * t1.u + t2.r * t1.q;
+        t.r = t2.q * t1.v + t2.r * t1.r;
+        VERIFY_CHECK(secp256k1_modinv64_det_check_pow2(&t, 62, 1));
         /* Update d,e using that transition matrix. */
         secp256k1_modinv64_update_de_62(&d, &e, &t, modinfo);
-        /* Update f,g using that transition matrix. */
-        VERIFY_CHECK(secp256k1_modinv64_mul_cmp_62(&f, 5, &modinfo->modulus, -1) > 0); /* f > -modulus */
-        VERIFY_CHECK(secp256k1_modinv64_mul_cmp_62(&f, 5, &modinfo->modulus, 1) <= 0); /* f <= modulus */
-        VERIFY_CHECK(secp256k1_modinv64_mul_cmp_62(&g, 5, &modinfo->modulus, -1) > 0); /* g > -modulus */
-        VERIFY_CHECK(secp256k1_modinv64_mul_cmp_62(&g, 5, &modinfo->modulus, 1) < 0);  /* g <  modulus */
-
-        secp256k1_modinv64_update_fg_62(&f, &g, &t);
-
-        VERIFY_CHECK(secp256k1_modinv64_mul_cmp_62(&f, 5, &modinfo->modulus, -1) > 0); /* f > -modulus */
-        VERIFY_CHECK(secp256k1_modinv64_mul_cmp_62(&f, 5, &modinfo->modulus, 1) <= 0); /* f <= modulus */
-        VERIFY_CHECK(secp256k1_modinv64_mul_cmp_62(&g, 5, &modinfo->modulus, -1) > 0); /* g > -modulus */
-        VERIFY_CHECK(secp256k1_modinv64_mul_cmp_62(&g, 5, &modinfo->modulus, 1) < 0);  /* g <  modulus */
     }
 
+    /* f and g now fit in a single limb, unless x was 0 (and then g is 0 and f does not matter).
+     * Do 15 more iterations on their exact values, for a total of 511 = 2*256-1 iterations. This
+     * suffices for 256-bit inputs. */
+    VERIFY_CHECK(zero_in || ((f[0] >> 16) | f[1] | f[2] | f[3] | (g[0] >> 16) | g[1] | g[2] | g[3]) == 0);
+    secp256k1_modinv64_bingcd_steps(&t1, f[0], g[0], 15);
+    secp256k1_modinv64_bingcd_update_fg(f, g, &t1);
+    /* The 15 iterations give a determinant of 2^15 or -2^15, and the scaling of the matrix by
+     * 2^16 multiplies that by 2^32. */
+    VERIFY_CHECK(secp256k1_modinv64_det_check_pow2(&t1, 47, 1));
+    /* Scale the transition matrix from 2^31 to 2^62. */
+    t.u = t1.u * ((int64_t)1 << 31);
+    t.v = t1.v * ((int64_t)1 << 31);
+    t.q = t1.q * ((int64_t)1 << 31);
+    t.r = t1.r * ((int64_t)1 << 31);
+    secp256k1_modinv64_update_de_62(&d, &e, &t, modinfo);
+
     /* At this point sufficient iterations have been performed that g must have reached 0
-     * and (if g was not originally 0) f must now equal +/- GCD of the initial f, g
-     * values i.e. +/- 1, and d now contains +/- the modular inverse. */
+     * and (if g was not originally 0) f must now equal the GCD of the initial f, g
+     * values i.e. 1, and d now contains the modular inverse. */
 
     /* g == 0 */
-    VERIFY_CHECK(secp256k1_modinv64_mul_cmp_62(&g, 5, &SECP256K1_SIGNED62_ONE, 0) == 0);
-    /* |f| == 1, or (x == 0 and d == 0 and f == modulus) */
-    VERIFY_CHECK(secp256k1_modinv64_mul_cmp_62(&f, 5, &SECP256K1_SIGNED62_ONE, -1) == 0 ||
-                 secp256k1_modinv64_mul_cmp_62(&f, 5, &SECP256K1_SIGNED62_ONE, 1) == 0 ||
-                 (secp256k1_modinv64_mul_cmp_62(x, 5, &SECP256K1_SIGNED62_ONE, 0) == 0 &&
+    VERIFY_CHECK((g[0] | g[1] | g[2] | g[3]) == 0);
+    /* f == 1, or (x == 0 and d == 0 and f == modulus) */
+    VERIFY_CHECK((f[0] == 1 && (f[1] | f[2] | f[3]) == 0) ||
+                 (zero_in &&
                   secp256k1_modinv64_mul_cmp_62(&d, 5, &SECP256K1_SIGNED62_ONE, 0) == 0 &&
-                  secp256k1_modinv64_mul_cmp_62(&f, 5, &modinfo->modulus, 1) == 0));
+                  secp256k1_modinv64_bingcd_cmp_var(f, m) == 0));
 
-    /* Optionally negate d, normalize to [0,modulus), and return it. */
-    secp256k1_modinv64_normalize_62(&d, f.v[4], modinfo);
+    /* Normalize d to [0,modulus), and return it. */
+    secp256k1_modinv64_normalize_62(&d, 0, modinfo);
     *x = d;
 }
 

@@ -5,6 +5,9 @@ It is based on the paper
 ["Fast constant-time gcd computation and modular inversion"](https://gcd.cr.yp.to/papers.html#safegcd)
 by Daniel J. Bernstein and Bo-Yin Yang. The references below are for the Date: 2019.04.13 version.
 
+The constant-time modular inverse in `src/modinv64_impl.h` is the exception. It uses another algorithm,
+which is explained in [bingcd_implementation.md](bingcd_implementation.md).
+
 The actual implementation is in C of course, but for demonstration purposes Python3 is used here.
 Most implementation aspects and optimizations are explained, except those that depend on the specific
 number representation used in the C code.
